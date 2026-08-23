@@ -193,6 +193,7 @@ struct gl_next_opts {
     bool delayed_peak;
     int sub_hdr_peak;
     int image_subs_hdr_peak;
+    int image_subs_colorspace;
     int border_background;
     float background_blur_radius;
     float corner_rounding;
@@ -232,6 +233,10 @@ const struct m_sub_options gl_next_conf = {
             M_RANGE(10, 10000)},
         {"image-subs-hdr-peak", OPT_CHOICE(image_subs_hdr_peak, {"sdr", PL_COLOR_SDR_WHITE},
             {"video", -1}, {"video-static", -2}, {"video-dynamic", -3}),  M_RANGE(10, 10000)},
+        {"image-subs-colorspace", OPT_CHOICE(image_subs_colorspace,
+            {"video", GPU_NEXT_IMAGE_SUBS_COLORSPACE_VIDEO},
+            {"sdr", GPU_NEXT_IMAGE_SUBS_COLORSPACE_SDR},
+            {"auto", GPU_NEXT_IMAGE_SUBS_COLORSPACE_AUTO})},
         {"allow-delayed-peak-detect", OPT_BOOL(delayed_peak)},
         {"border-background", OPT_CHOICE(border_background,
             {"none",  BACKGROUND_NONE},
@@ -259,6 +264,7 @@ const struct m_sub_options gl_next_conf = {
         .background_blur_radius = 16.0f,
         .inter_preserve = true,
         .image_subs_hdr_peak = 1000,
+        .image_subs_colorspace = GPU_NEXT_IMAGE_SUBS_COLORSPACE_VIDEO,
         .target_hint = -1,
         .target_hint_strict = true,
     },
@@ -270,6 +276,12 @@ int gpu_next_get_image_subs_hdr_peak(const struct m_config_cache *cache)
 {
     const struct gl_next_opts *opts = cache->opts;
     return opts->image_subs_hdr_peak;
+}
+
+int gpu_next_get_image_subs_colorspace(const struct m_config_cache *cache)
+{
+    const struct gl_next_opts *opts = cache->opts;
+    return opts->image_subs_colorspace;
 }
 
 static pl_buf get_dr_buf(struct priv *p, const uint8_t *ptr)
@@ -427,7 +439,15 @@ static struct pl_color_space bgra_overlay_color(struct priv *p,
 {
     struct pl_color_space color = pl_color_space_srgb;
 
-    if (src && (item->video_color_space || b->bgra.video_color_space)) {
+    bool use_video_colorspace = src &&
+        (p->next_opts->image_subs_colorspace ==
+             GPU_NEXT_IMAGE_SUBS_COLORSPACE_VIDEO ||
+         (p->next_opts->image_subs_colorspace ==
+              GPU_NEXT_IMAGE_SUBS_COLORSPACE_AUTO &&
+          !pl_color_transfer_is_hdr(src->params.color.transfer)));
+
+    if (use_video_colorspace &&
+        (item->video_color_space || b->bgra.video_color_space)) {
         // Muxed image subtitles and overlays tagged with video_colorspace
         // are in the video's colorspace
         color = src->params.color;
@@ -456,13 +476,22 @@ static struct pl_color_space bgra_overlay_color(struct priv *p,
             color.hdr.max_luma = ref_luma;
         }
     } else {
-        // sRGB, unless tagged explicitly
+        // Bitmap subtitles are normally authored as SDR graphics. Do not make
+        // PGS/VobSub/DVB bitmaps inherit PQ/HLG/Dolby Vision transfer metadata
+        // when SDR or auto mode selects sRGB.
         if (b->bgra.primaries)
             color.primaries = b->bgra.primaries;
         if (b->bgra.transfer)
             color.transfer = b->bgra.transfer;
-        if (!pl_color_transfer_is_hdr(color.transfer) && ref_luma)
-            color.hdr.max_luma = ref_luma;
+        if (!pl_color_transfer_is_hdr(color.transfer)) {
+            int peak = p->next_opts->image_subs_hdr_peak;
+            if (peak >= 10)
+                color.hdr.max_luma = peak;
+            else if (ref_luma)
+                color.hdr.max_luma = ref_luma;
+            else
+                color.hdr.max_luma = PL_COLOR_SDR_WHITE;
+        }
     }
 
     // Explicit luminance peak overrides every other metadata
