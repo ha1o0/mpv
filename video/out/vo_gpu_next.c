@@ -272,6 +272,12 @@ const struct m_sub_options gl_next_conf = {
     .change_flags = UPDATE_VIDEO,
 };
 
+int gpu_next_get_sub_hdr_peak(const struct m_config_cache *cache)
+{
+    const struct gl_next_opts *opts = cache->opts;
+    return opts->sub_hdr_peak;
+}
+
 int gpu_next_get_image_subs_hdr_peak(const struct m_config_cache *cache)
 {
     const struct gl_next_opts *opts = cache->opts;
@@ -507,13 +513,15 @@ static struct pl_color_space bgra_overlay_color(struct priv *p,
 static struct pl_color_space libass_overlay_color(struct priv *p,
                                                   const struct sub_bitmaps *item,
                                                   const struct mp_image *src,
+                                                  const struct pl_frame *frame,
                                                   float ref_luma)
 {
     struct pl_color_space color = pl_color_space_srgb;
 
     if (src && item->video_color_space && !pl_color_transfer_is_hdr(src->params.color.transfer))
         color = src->params.color;
-    if (src && pl_color_transfer_is_hdr(src->params.color.transfer) &&
+    if (src && (pl_color_space_is_hdr(&frame->color) ||
+                pl_color_space_is_hdr(&src->params.color)) &&
         p->next_opts->sub_hdr_peak)
     {
         color.hdr = (struct pl_hdr_metadata) {
@@ -587,7 +595,7 @@ static void update_overlays(struct vo *vo, struct mp_osd_res res,
                 continue;
             struct pl_color_space part_color = item->format == SUBBITMAP_BGRA
                                     ? bgra_overlay_color(p, item, b, src, ref_luma)
-                                    : libass_overlay_color(p, item, src, ref_luma);
+                                    : libass_overlay_color(p, item, src, frame, ref_luma);
             // Emit pl_overlay per each distinct colorspace run
             if (start >= 0 && !pl_color_space_equal(&color, &part_color)) {
                 dup_stereo_parts(p, entry, start, res, div);
