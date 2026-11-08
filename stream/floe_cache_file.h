@@ -8,6 +8,7 @@
 #ifndef _WIN32
 #include <utime.h>
 #endif
+
 #include "config.h"
 #include "mpv_talloc.h"
 #include "osdep/io.h"
@@ -60,6 +61,51 @@ static inline char *floe_cache_windows_utf8_path(const char *path)
     return result;
 }
 #endif
+
+// Directory identity and high-resolution change time. File publication uses
+// rename; old writers therefore invalidate inventories too. Coarse timestamps
+// are not a safe cache key and deliberately disable reuse.
+static inline bool floe_cache_directory_stamp(const char *path, uint64_t out[4])
+{
+#ifdef _WIN32
+    wchar_t *wide = floe_cache_windows_path(NULL, path);
+    if (!wide) return false;
+    HANDLE handle = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL);
+    talloc_free(wide);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_BASIC_INFO basic;
+    bool ok = GetFileInformationByHandle(handle, &info) &&
+        GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) &&
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    if (ok) {
+        out[0] = info.dwVolumeSerialNumber;
+        out[1] = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+        out[2] = basic.LastWriteTime.QuadPart;
+        out[3] = basic.ChangeTime.QuadPart;
+        ok = out[2] % 10000000 != 0;
+    }
+    CloseHandle(handle);
+    return ok;
+#else
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    out[0] = st.st_dev;
+    out[1] = st.st_ino;
+#ifdef __APPLE__
+    out[2] = (uint64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;
+    out[3] = (uint64_t)st.st_ctimespec.tv_sec * 1000000000 + st.st_ctimespec.tv_nsec;
+#else
+    out[2] = (uint64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+    out[3] = (uint64_t)st.st_ctim.tv_sec * 1000000000 + st.st_ctim.tv_nsec;
+#endif
+    return out[2] % 1000000000 != 0;
+#endif
+}
 
 // Limit extended-path handling to the cache. POSIX keeps the original paths
 // and filesystem calls, including its existing no-follow ownership checks.

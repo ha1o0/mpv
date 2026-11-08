@@ -187,7 +187,7 @@ static char *chunk_file(const char *root, const char *key)
 {
     char *directory = media_directory(root, key), *path = NULL;
     DIR *dir = floe_cache_opendir(directory);
-    assert(dir);
+    if (!dir) { talloc_free(directory); return NULL; }
     struct dirent *entry;
     while ((entry = readdir(dir))) {
         size_t n = strlen(entry->d_name);
@@ -374,15 +374,16 @@ static void test_deferred_publication(void)
             assert(read_cache(s, i * FLOE_CACHE_CHUNK_SIZE, FLOE_CACHE_CHUNK_SIZE, 'A')
                 == FLOE_CACHE_CHUNK_SIZE);
         if (mode != 4) assert(!chunk_file(root, key));
-        assert(close(guard) == 0);
         if (mode == 2) clear_media(root, key);
+        assert(close(guard) == 0);
         if (mode == 3) {
             // Normal close also drains deferred bytes without an extra read.
             free_stream(s);
             s = NULL;
         } else {
             mp_sleep_ns(110 * 1000 * 1000);
-            assert(stream_floe_cache_flush_due(s));
+            // Full fragments retry on the writer thread without requiring a
+            // subsequent demuxer read/idle callback.
             if (mode == 1) {
                 assert(read_cache(s, 2 * FLOE_CACHE_CHUNK_SIZE, FLOE_CACHE_CHUNK_SIZE, 'A')
                     == FLOE_CACHE_CHUNK_SIZE);
@@ -405,6 +406,55 @@ static void test_deferred_publication(void)
         talloc_free(name); talloc_free(root); talloc_free(key);
     }
     puts("deferred fragments survive contention, idle, continued reads and close; clear revokes them");
+}
+
+static void test_streaming_during_disk_contention(void)
+{
+    reset_input();
+    input.length = 20 * FLOE_CACHE_CHUNK_SIZE;
+    char *root = mp_path_join(NULL, base, "nonblocking-writer"), *key = key_for("movie");
+    struct stream *s = open_cache(root, key, 128 * 1024 * 1024);
+    int guard = hold_cache_guard(root);
+    int64_t started = mp_time_ns();
+    // Keep the real disk guard locked throughout seventeen chunks. The last is
+    // outside the bounded writer queue, but all HTTP bytes must still arrive.
+    for (int i = 0; i < 17 * FLOE_CACHE_CHUNK_SIZE; i += 64 * 1024)
+        assert(read_cache(s, i, 64 * 1024, 'A') == 64 * 1024);
+    assert(mp_time_ns() - started < MP_TIME_S_TO_NS(1));
+    assert(close(guard) == 0);
+    free_stream(s);
+    input.offline = true; input.opens = 0;
+    s = open_cache(root, key, 128 * 1024 * 1024);
+    for (int i = 0; i < 16; i++)
+        assert(read_cache(s, i * FLOE_CACHE_CHUNK_SIZE, FLOE_CACHE_CHUNK_SIZE, 'A') == FLOE_CACHE_CHUNK_SIZE);
+    assert(input.opens == 0);
+    assert(read_cache(s, 16 * FLOE_CACHE_CHUNK_SIZE, 1, 'A') == 0);
+    assert(input.opens == 1); // Overflow is a real hole, never bogus coverage.
+    free_stream(s);
+    talloc_free(root); talloc_free(key);
+    puts("streaming ignores slow disk, retains its bounded queue and exposes overflow as holes");
+}
+
+static void test_inventory_external_changes(void)
+{
+    reset_input();
+    char *root = mp_path_join(NULL, base, "inventory-changes"), *key = key_for("movie");
+    seed(root, key, 32768);
+    struct stream *reader = open_cache(root, key, 1024 * 1024);
+    assert(read_cache(reader, 0, 32768, 'A') == 32768);
+    // Another writer publishes a new island after the reader built an index.
+    struct stream *writer = open_cache(root, key, 1024 * 1024);
+    assert(read_cache(writer, 65536, 16384, 'A') == 16384);
+    free_stream(writer);
+    input.offline = true; input.opens = 0;
+    assert(read_cache(reader, 65536, 16384, 'A') == 16384);
+    assert(input.opens == 0);
+    // Clearing must invalidate a cached directory and its in-memory chunk.
+    clear_media(root, key);
+    assert(read_cache(reader, 0, 1, 'A') == 0);
+    free_stream(reader);
+    talloc_free(root); talloc_free(key);
+    puts("directory inventory observes other writers and cache clears");
 }
 
 static void test_changes(void)
@@ -702,10 +752,99 @@ static void test_file_paths(void)
     puts("long UTF-8 cache paths preserve publication, coverage, offline reads and cleanup");
 }
 
+static void benchmark_inventory(const char *root, int files, bool full)
+{
+    reset_input();
+    input.length = 64 * 1024 * 1024;
+    char *key = key_for("benchmark"), *other = key_for("unrelated");
+    char *directory = media_directory(root, other);
+    mp_mkdirp(directory);
+    char *zero = key_for("fragment");
+    for (int i = 0; i < files; i++) {
+        // Unrelated files are never served. Full-quota scenarios use sparse
+        // 4 MiB files: 12800/25600 entries model 50/100 GiB of logical data
+        // without allocating that much disk space.
+        int size = full ? FLOE_CACHE_CHUNK_SIZE : 1;
+        char *path = talloc_asprintf(NULL, "%s/%s.%s.%" PRId64 ".%d.%s.chunk",
+            directory, other, zero, (int64_t)i * size, size, zero);
+        FILE *file = cache_fopen(path, "wb"); assert(file);
+        assert(fseek(file, size - 1, SEEK_SET) == 0);
+        fputc('X', file); assert(fclose(file) == 0); talloc_free(path);
+    }
+    int64_t quota = full ? MPMAX(8 * 1024 * 1024, (int64_t)files * FLOE_CACHE_CHUNK_SIZE)
+                        : 1024 * 1024 * 1024;
+    if (full && files == 0) {
+        // Add a sparse file so the root starts at its quota. The existing
+        // inventory includes its actual stat size and must evict it safely.
+        for (int i = 0; i < 2; i++) {
+            int size = FLOE_CACHE_CHUNK_SIZE - (i ? files : 0);
+            char *path = talloc_asprintf(NULL, "%s/%s.%s.%d.%d.%s.chunk",
+                directory, other, zero, files + i * FLOE_CACHE_CHUNK_SIZE, size, zero);
+            FILE *file = cache_fopen(path, "wb"); assert(file);
+            assert(fseek(file, size - 1, SEEK_SET) == 0);
+            fputc('X', file); assert(fclose(file) == 0); talloc_free(path);
+        }
+    }
+    int64_t started = mp_time_ns();
+    struct stream *s = open_cache(root, key, quota);
+    int64_t opened = mp_time_ns();
+    // A 100 MiB/s source is fast enough to expose a 10 MiB/s cache bottleneck,
+    // while letting an ordinary disk persist all fragments without overflow.
+    for (int offset = 0; offset < input.length; offset += 64 * 1024) {
+        assert(read_cache(s, offset, 64 * 1024, 'A') == 64 * 1024);
+        int64_t target = opened + (int64_t)(offset + 64 * 1024) * 1000000000 / (100 * 1024 * 1024);
+        int64_t wait = target - mp_time_ns();
+        if (wait > 0) mp_sleep_ns(wait);
+    }
+    int64_t received = mp_time_ns();
+    free_stream(s);
+    int64_t finished = mp_time_ns();
+    int opens = input.opens;
+    input.offline = true; input.opens = 0;
+    s = open_cache(root, key, quota);
+    int64_t persisted = 0;
+    if (!full || quota >= input.length) {
+        for (int offset = 0; offset < input.length;) {
+            int got = read_cache(s, offset, 64 * 1024, 'A');
+            assert(got > 0); offset += got;
+        }
+        persisted = input.length;
+    } else {
+        struct mpv_node state;
+        assert(stream_floe_cache_get_state(s, &state));
+        struct mpv_node *ranges = node_map_get(&state, "ranges");
+        for (int i = 0; i < ranges->u.list->num; i++) {
+            struct mpv_node *range = &ranges->u.list->values[i];
+            int64_t start = node_map_get(range, "start")->u.int64;
+            int64_t end = node_map_get(range, "end")->u.int64;
+            persisted += end - start;
+            for (int64_t offset = start; offset < end;) {
+                int got = read_cache(s, offset, MPMIN(end - offset, 64 * 1024), 'A');
+                assert(got > 0); offset += got;
+            }
+        }
+        assert(persisted > 0);
+        talloc_free(state.u.list);
+    }
+    assert(input.opens == 0);
+    free_stream(s);
+    assert(data_size(root) <= quota);
+    printf("{\"files\":%d,\"full\":%s,\"logical_quota_GiB\":%.3f,\"open_ms\":%.3f,\"receive_MiB_s\":%.3f,"
+        "\"publish_ms\":%.3f,\"origin_opens\":%d,\"persisted_MiB\":%.3f,\"offline_verified\":true}\n",
+        files, full ? "true" : "false", quota / (1024.0 * 1024 * 1024), MP_TIME_NS_TO_MS(opened - started),
+        64 / MP_TIME_NS_TO_S(received - opened), MP_TIME_NS_TO_MS(finished - received),
+        opens, persisted / (1024.0 * 1024));
+    talloc_free(key); talloc_free(other); talloc_free(directory); talloc_free(zero);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     mp_time_init();
+    if (argc == 5 && !strcmp(argv[1], "--benchmark")) {
+        benchmark_inventory(argv[2], atoi(argv[3]), atoi(argv[4]) != 0);
+        return 0;
+    }
     if (argc == 7 && !strcmp(argv[1], "--pending-write")) {
         reset_input(); source = argv[3];
         int start = atoi(argv[5]), length = atoi(argv[6]);
@@ -752,6 +891,8 @@ int main(int argc, char **argv)
     test_offline_and_related();
     test_lock_contention();
     test_deferred_publication();
+    test_streaming_during_disk_contention();
+    test_inventory_external_changes();
     test_changes();
     test_corruption();
     test_quota_and_clear();
