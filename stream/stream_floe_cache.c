@@ -41,7 +41,16 @@ enum cache_write_result { CACHE_WRITE_OK, CACHE_WRITE_BUSY, CACHE_WRITE_DISABLED
 struct cache_file {
     char *path;
     int64_t size, modified;
-    bool pending, retained;
+    bool pending, retained, removed;
+};
+struct cache_inventory {
+    struct cache_inventory *next;
+    char *directory;
+    uint64_t stamp[4];
+    char generation[65];
+    struct cache_file *files;
+    int count;
+    bool reusable;
 };
 struct cache_chunk {
     int64_t start, length;
@@ -57,8 +66,12 @@ struct deferred_chunk {
     int64_t start;
     int size;
 };
-#define MAX_DEFERRED_CHUNKS 8
-#define DEFERRED_RETRY_NS (100 * 1000 * 1000)
+// Cover a default 64 MiB startup burst while the worker indexes an old cache.
+// This remains bounded; sustained disk overload skips optional new fragments.
+#define MAX_DEFERRED_CHUNKS 16
+struct cache_writer;
+struct floe_cache_stream;
+static void stop_writer(struct floe_cache_stream *cache, bool drain);
 struct floe_cache_stream {
     struct stream *stream, *lower;
     struct floe_cache_curl_session *http;
@@ -69,15 +82,15 @@ struct floe_cache_stream {
     uint8_t *pending;
     int pending_length;
     int64_t pending_since;
-    struct deferred_chunk *deferred, *deferred_tail;
-    int deferred_count;
-    int64_t retry_after;
+    struct cache_writer *writer;
     bool deferred_overflow_warned;
     uint8_t *read_buffer;
     char *read_path;
     int64_t read_start;
     int read_length;
     bool publish, failed, metadata_pending;
+    struct cache_inventory *inventory;
+    int inventory_files, inventory_directories;
 };
 
 static mp_mutex floe_cache_lock = MP_STATIC_MUTEX_INITIALIZER;
@@ -490,18 +503,158 @@ static bool collect_leaf(void *ctx, const char *directory, bool legacy,
             closedir(dir); return false;
         }
         if (!S_ISREG(st.st_mode) || st.st_size < 0) continue;
-        *files = talloc_realloc(ctx, *files, struct cache_file, *count + 1);
-        (*files)[(*count)++] = (struct cache_file){
+        MP_TARRAY_APPEND(ctx, *files, *count, ((struct cache_file){
             .path = path, .size = st.st_size, .modified = st.st_mtime,
             .pending = strlen(item->d_name) > 8 &&
                 !strcmp(item->d_name + strlen(item->d_name) - 8, ".pending"),
-        };
+        }));
     }
     closedir(dir);
     return true;
 }
 
-static bool collect_files(void *ctx, const char *root, struct cache_file **files,
+// Disposable per-directory inventories avoid stat/open on every cached fragment
+// for every incoming 4 MiB. The root lock serializes their validation with all
+// publications; a directory stamp detects older writers, and the shared marker
+// detects new writers even if timestamps collide. Neither proves byte integrity.
+static void inventory_generation(const char *directory, char out[65])
+{
+    char *path = mp_path_join(NULL, directory, ".inventory-v1");
+    char *value = read_file(NULL, path, 64, NULL);
+    out[0] = 0;
+    if (value && hex_string(value, false)) memcpy(out, value, 65);
+    else if (!floe_cache_path_missing(path)) { out[0] = '!'; out[1] = 0; }
+    talloc_free(value); talloc_free(path);
+}
+
+static bool inventory_matches(struct cache_inventory *item)
+{
+    uint64_t stamp[4];
+    char generation[65];
+    inventory_generation(item->directory, generation);
+    return item->reusable && generation[0] != '!' &&
+        floe_cache_directory_stamp(item->directory, stamp) &&
+        !memcmp(stamp, item->stamp, sizeof(stamp)) &&
+        !strcmp(generation, item->generation);
+}
+
+static struct cache_inventory *inventory_find(struct floe_cache_stream *cache,
+                                              const char *directory)
+{
+    for (struct cache_inventory *item = cache->inventory; item; item = item->next)
+        if (!strcmp(item->directory, directory)) return item;
+    return NULL;
+}
+
+static void inventory_reset(struct floe_cache_stream *cache)
+{
+    while (cache->inventory) {
+        struct cache_inventory *next = cache->inventory->next;
+        talloc_free(cache->inventory);
+        cache->inventory = next;
+    }
+    cache->inventory_files = cache->inventory_directories = 0;
+}
+
+static struct cache_inventory *inventory_read(struct floe_cache_stream *cache,
+                                              const char *directory, bool legacy)
+{
+    struct cache_inventory *item = inventory_find(cache, directory);
+    if (item && inventory_matches(item)) return item;
+    if (!item) {
+        if (cache->inventory_directories >= 2048 || cache->inventory_files >= 65536)
+            inventory_reset(cache);
+        item = talloc_zero(cache, struct cache_inventory);
+        item->directory = talloc_strdup(item, directory);
+        item->next = cache->inventory;
+        cache->inventory = item;
+        cache->inventory_directories++;
+    }
+    cache->inventory_files -= item->count;
+    talloc_free(item->files);
+    item->files = NULL; item->count = 0; item->reusable = false;
+    void *ctx = talloc_new(NULL);
+    struct cache_file *files = NULL;
+    int count = 0;
+    if (!collect_leaf(ctx, directory, legacy, &files, &count)) {
+        talloc_free(ctx); return NULL;
+    }
+    item->files = talloc_array(item, struct cache_file, count);
+    for (int i = 0; i < count; i++) {
+        item->files[i] = files[i];
+        item->files[i].path = talloc_strdup(item->files, files[i].path);
+    }
+    item->count = count;
+    cache->inventory_files += count;
+    inventory_generation(directory, item->generation);
+    item->reusable = floe_cache_directory_stamp(directory, item->stamp);
+    talloc_free(ctx);
+    return item;
+}
+
+static char *inventory_parent(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? talloc_strndup(NULL, path, slash - path) : NULL;
+}
+
+static bool inventory_before_change(struct floe_cache_stream *cache, const char *path)
+{
+    char *directory = inventory_parent(path);
+    if (!directory) return false;
+    struct cache_inventory *item = inventory_find(cache, directory);
+    if (item && !inventory_matches(item)) item->reusable = false;
+    char generation[65];
+    for (int i = 0; i < 8; i++)
+        snprintf(generation + i * 8, 9, "%08" PRIx32, av_get_random_seed());
+    char *marker = mp_path_join(NULL, directory, ".inventory-v1");
+    bool ok = write_atomic(marker, generation, 64);
+    if (item && ok) memcpy(item->generation, generation, 65);
+    talloc_free(marker); talloc_free(directory);
+    return ok;
+}
+
+static void inventory_changed(struct floe_cache_stream *cache, const char *path,
+                               bool deleted)
+{
+    char *directory = inventory_parent(path);
+    struct cache_inventory *item = directory ? inventory_find(cache, directory) : NULL;
+    if (item && item->reusable) {
+        for (int i = 0; i < item->count; i++) {
+            if (strcmp(item->files[i].path, path)) continue;
+            talloc_free(item->files[i].path);
+            item->files[i] = item->files[--item->count];
+            cache->inventory_files--;
+            break;
+        }
+        struct stat st;
+        if (!deleted && floe_cache_lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            item->files = talloc_realloc(item, item->files, struct cache_file, item->count + 1);
+            item->files[item->count++] = (struct cache_file){
+                .path = talloc_strdup(item->files, path), .size = st.st_size,
+                .modified = st.st_mtime,
+            };
+            cache->inventory_files++;
+        }
+        item->reusable = floe_cache_directory_stamp(directory, item->stamp);
+    }
+    talloc_free(directory);
+}
+
+static bool cached_collect_leaf(struct floe_cache_stream *cache, void *ctx,
+    const char *directory, bool legacy, struct cache_file **files, int *count)
+{
+    struct cache_inventory *item = inventory_read(cache, directory, legacy);
+    if (!item) return false;
+    *files = talloc_realloc(ctx, *files, struct cache_file, *count + item->count);
+    for (int i = 0; i < item->count; i++) {
+        (*files)[*count] = item->files[i];
+        (*files)[(*count)++].path = talloc_strdup(ctx, item->files[i].path);
+    }
+    return true;
+}
+
+static bool collect_files(struct floe_cache_stream *cache, void *ctx, const char *root, struct cache_file **files,
                           int *count)
 {
     *files = NULL; *count = 0;
@@ -512,7 +665,7 @@ static bool collect_files(void *ctx, const char *root, struct cache_file **files
     while (ok && (item = readdir(dir))) {
         char *source = mp_path_join(ctx, root, item->d_name);
         if (!strcmp(item->d_name, "floe-cache")) {
-            ok = collect_leaf(ctx, source, true, files, count);
+            ok = cached_collect_leaf(cache, ctx, source, true, files, count);
             continue;
         }
         if (!source_name(item->d_name) || !directory_exists(source, false)) continue;
@@ -522,7 +675,7 @@ static bool collect_files(void *ctx, const char *root, struct cache_file **files
         while (ok && (child = readdir(children))) {
             if (!hex_string(child->d_name, false)) continue;
             char *media = mp_path_join(ctx, source, child->d_name);
-            ok = collect_leaf(ctx, media, false, files, count);
+            ok = cached_collect_leaf(cache, ctx, media, false, files, count);
         }
         closedir(children);
     }
@@ -536,6 +689,50 @@ static int compare_modified(const void *a, const void *b)
     if (left->modified != right->modified)
         return left->modified < right->modified ? -1 : 1;
     return strcmp(left->path, right->path);
+}
+
+static bool invalidate_eviction_directory(struct floe_cache_stream *cache,
+    void *ctx, const char *path, char ***changed, int *count)
+{
+    char *directory = inventory_parent(path);
+    if (!directory) return false;
+    for (int i = 0; i < *count; i++) {
+        if (!strcmp((*changed)[i], directory)) { talloc_free(directory); return true; }
+    }
+    bool ok = inventory_before_change(cache, path);
+    if (ok) {
+        struct cache_inventory *item = inventory_find(cache, directory);
+        if (item) item->reusable = false;
+        MP_TARRAY_APPEND(ctx, *changed, *count, talloc_steal(ctx, directory));
+    } else {
+        talloc_free(directory);
+    }
+    return ok;
+}
+
+static void inventory_after_eviction(struct floe_cache_stream *cache,
+    struct cache_file *files, int count, char **changed, int num_changed)
+{
+    for (int d = 0; d < num_changed; d++) {
+        struct cache_inventory *item = inventory_find(cache, changed[d]);
+        if (!item) continue;
+        cache->inventory_files -= item->count;
+        talloc_free(item->files); item->files = NULL; item->count = 0;
+        size_t length = strlen(changed[d]);
+        for (int i = 0; i < count; i++) {
+            if (files[i].removed || strncmp(files[i].path, changed[d], length) ||
+                files[i].path[length] != '/' || strchr(files[i].path + length + 1, '/')) continue;
+            struct cache_file file = files[i];
+            file.retained = false;
+            // Parent paths to the array only after its final allocation.
+            MP_TARRAY_APPEND(item, item->files, item->count, file);
+        }
+        for (int i = 0; i < item->count; i++)
+            item->files[i].path = talloc_strdup(item->files, item->files[i].path);
+        cache->inventory_files += item->count;
+        inventory_generation(item->directory, item->generation);
+        item->reusable = floe_cache_directory_stamp(item->directory, item->stamp);
+    }
 }
 
 static int64_t current_quota(struct floe_cache_stream *cache)
@@ -560,11 +757,15 @@ static bool make_room_except(struct floe_cache_stream *cache, int64_t extra,
     void *ctx = talloc_new(NULL);
     struct cache_file *files;
     int count;
-    bool ok = collect_files(ctx, cache->root, &files, &count);
+    bool ok = collect_files(cache, ctx, cache->root, &files, &count);
+    char **changed = NULL;
+    int num_changed = 0;
     int64_t total = 0;
     for (int i = 0; ok && i < count; i++) {
         if (files[i].pending) {
-            ok = floe_cache_unlink(files[i].path) == 0;
+            ok = invalidate_eviction_directory(cache, ctx, files[i].path, &changed, &num_changed) &&
+                floe_cache_unlink(files[i].path) == 0;
+            files[i].removed = ok;
             files[i].size = 0;
         }
         if (files[i].size > INT64_MAX - total) ok = false;
@@ -587,11 +788,26 @@ static bool make_room_except(struct floe_cache_stream *cache, int64_t extra,
         int64_t target = MPMAX(0, limit - extra - MPMIN(limit / 20, FLOE_CACHE_CHUNK_SIZE * 8));
         for (int i = 0; ok && i < count && total > target; i++) {
             if (files[i].pending || files[i].retained) continue;
-            if (floe_cache_unlink(files[i].path) != 0) { ok = false; break; }
+            struct stat st;
+            if (floe_cache_lstat(files[i].path, &st) != 0) {
+                if (errno == ENOENT) { total -= files[i].size; files[i].removed = true; continue; }
+                ok = false; break;
+            }
+            // Readers only touch timestamps. Reconsider a recently used victim
+            // instead of reopening every file whenever the quota becomes full.
+            if (st.st_mtime > files[i].modified) {
+                files[i].modified = st.st_mtime;
+                qsort(files + i, count - i, sizeof(*files), compare_modified);
+                i--; continue;
+            }
+            if (!invalidate_eviction_directory(cache, ctx, files[i].path, &changed, &num_changed) ||
+                floe_cache_unlink(files[i].path) != 0) { ok = false; break; }
+            files[i].removed = true;
             total -= files[i].size;
         }
     }
     ok = ok && total <= limit - extra;
+    if (ok) inventory_after_eviction(cache, files, count, changed, num_changed);
     talloc_free(ctx);
     return ok;
 }
@@ -618,6 +834,12 @@ static bool current_version(struct floe_cache_stream *cache)
 
 static void remove_media(struct floe_cache_stream *cache)
 {
+    char *meta = metadata_path(NULL, cache);
+    bool writable = inventory_before_change(cache, meta);
+    talloc_free(meta);
+    if (!writable) return;
+    struct cache_inventory *inventory = inventory_find(cache, cache->directory);
+    if (inventory) inventory->reusable = false;
     if (!directory_exists(cache->directory, false)) return;
     DIR *dir = floe_cache_opendir(cache->directory);
     if (!dir) return;
@@ -635,6 +857,7 @@ static void remove_media(struct floe_cache_stream *cache)
 
 static void invalidate(struct floe_cache_stream *cache)
 {
+    stop_writer(cache, false);
     struct cache_lock lock;
     if (root_lock_for_io(cache, &lock)) {
         if (valid_lease(cache) && current_version(cache)) remove_media(cache);
@@ -676,6 +899,7 @@ static enum cache_write_result register_metadata(struct floe_cache_stream *cache
     if (ok) {
         remove_media(cache);
         ok = write_atomic(path, json, strlen(json));
+        if (ok) inventory_changed(cache, path, false);
     }
     talloc_free(node.u.list); talloc_free(json); talloc_free(ctx);
     root_unlock(&lock);
@@ -708,16 +932,21 @@ static enum cache_write_result write_chunk(struct floe_cache_stream *cache,
     int num_covered = 0, num_missing = 0;
     struct cache_span *covered = NULL, *missing = NULL;
     int64_t end = start + size;
-    DIR *dir = ok ? floe_cache_opendir(cache->directory) : NULL;
-    ok = ok && dir;
-    struct dirent *item;
-    while (ok && (item = readdir(dir))) {
+    struct cache_inventory *inventory = ok ? inventory_read(cache, cache->directory, false) : NULL;
+    ok = ok && inventory;
+    // A corrupt file invalidates this inventory. Keep a private list while
+    // removing it so the loop never keeps pointers into an invalid snapshot.
+    int entries = inventory ? inventory->count : 0;
+    char **paths = talloc_array(ctx, char *, entries);
+    for (int i = 0; i < entries; i++) paths[i] = talloc_strdup(ctx, inventory->files[i].path);
+    for (int i = 0; ok && i < entries; i++) {
         struct cache_chunk chunk;
-        if (!parse_chunk(item->d_name, cache->key, &chunk) ||
+        const char *name = strrchr(paths[i], '/') + 1;
+        if (!parse_chunk(name, cache->key, &chunk) ||
             strcmp(chunk.version, cache->version) || chunk.start >= end ||
             chunk.start + chunk.length <= start ||
             chunk.start + chunk.length > cache->metadata.length) continue;
-        char *path = mp_path_join(ctx, cache->directory, item->d_name);
+        char *path = paths[i];
         int length = 0;
         char *bytes = read_file(ctx, path, FLOE_CACHE_CHUNK_SIZE, &length);
         char checksum[65] = {0};
@@ -726,13 +955,14 @@ static enum cache_write_result write_chunk(struct floe_cache_stream *cache,
         talloc_free(bytes);
         if (!valid) {
             // A corrupt published file is a hole, never deduplication evidence.
-            ok = floe_cache_unlink(path) == 0 || errno == ENOENT;
+            ok = inventory_before_change(cache, path) &&
+                (floe_cache_unlink(path) == 0 || errno == ENOENT);
+            if (ok) inventory_changed(cache, path, true);
             continue;
         }
         MP_TARRAY_APPEND(ctx, covered, num_covered, ((struct cache_span){
             .start = chunk.start, .end = chunk.start + chunk.length, .path = path}));
     }
-    if (dir) closedir(dir);
     if (num_covered) qsort(covered, num_covered, sizeof(*covered), compare_span_start);
     int64_t cursor = start, additional = 0;
     for (int i = 0; i < num_covered; i++) {
@@ -758,81 +988,138 @@ static enum cache_write_result write_chunk(struct floe_cache_stream *cache,
         char checksum[65]; sha256(checksum, part, length);
         char *path = talloc_asprintf(ctx, "%s/%s.%s.%" PRId64 ".%d.%s.chunk",
             cache->directory, cache->key, cache->version, missing[i].start, length, checksum);
-        ok = write_atomic(path, part, length);
+        ok = inventory_before_change(cache, path) && write_atomic(path, part, length);
+        if (ok) inventory_changed(cache, path, false);
     }
     if (ok && additional) floe_cache_touch(meta);
     talloc_free(ctx); root_unlock(&lock);
     return ok ? CACHE_WRITE_OK : CACHE_WRITE_DISABLED;
 }
 
-static void discard_deferred(struct floe_cache_stream *cache)
+struct cache_writer {
+    mp_mutex mutex;
+    mp_cond wakeup;
+    mp_thread thread;
+    struct floe_cache_stream *copy;
+    struct deferred_chunk *head, *tail;
+    int count; // Includes the fragment currently being written.
+    bool closing, discard, failed;
+    int64_t close_deadline;
+};
+
+static MP_THREAD_VOID cache_writer_thread(void *arg)
 {
-    while (cache->deferred) {
-        struct deferred_chunk *chunk = cache->deferred;
-        cache->deferred = chunk->next;
-        talloc_free(chunk);
+    struct cache_writer *writer = arg;
+    mp_mutex_lock(&writer->mutex);
+    while (true) {
+        while (!writer->head && !writer->closing)
+            mp_cond_wait(&writer->wakeup, &writer->mutex);
+        if (!writer->head) break;
+        struct deferred_chunk *chunk = writer->head;
+        int64_t deadline = mp_time_ns() + MP_TIME_S_TO_NS(5);
+        while (!writer->discard && !writer->failed) {
+            mp_mutex_unlock(&writer->mutex);
+            enum cache_write_result result = write_chunk(writer->copy,
+                chunk->start, chunk->data, chunk->size);
+            mp_mutex_lock(&writer->mutex);
+            if (result == CACHE_WRITE_OK) break;
+            if (result == CACHE_WRITE_DISABLED || mp_time_ns() >= deadline ||
+                (writer->closing && mp_time_ns() >= writer->close_deadline) ||
+                mp_cancel_test(writer->copy->stream->cancel)) {
+                writer->failed = true;
+                break;
+            }
+            // Releasing this mutex also lets close/cancel wake the retry.
+            mp_cond_timedwait(&writer->wakeup, &writer->mutex, MP_TIME_MS_TO_NS(20));
+        }
+        writer->head = chunk->next;
+        if (!writer->head) writer->tail = NULL;
+        writer->count--;
+        talloc_free(chunk->data);
+        free(chunk);
     }
-    cache->deferred_tail = NULL;
-    cache->deferred_count = 0;
+    mp_mutex_unlock(&writer->mutex);
+    MP_THREAD_RETURN();
 }
 
-static void drain_deferred(struct floe_cache_stream *cache)
+static bool start_writer(struct floe_cache_stream *cache)
 {
-    if (!cache->publish) { discard_deferred(cache); return; }
-    while (cache->deferred) {
-        struct deferred_chunk *chunk = cache->deferred;
-        enum cache_write_result result = write_chunk(cache, chunk->start,
-                                                     chunk->data, chunk->size);
-        if (result == CACHE_WRITE_BUSY) {
-            cache->retry_after = mp_time_ns() + DEFERRED_RETRY_NS;
-            return;
-        }
-        if (result == CACHE_WRITE_DISABLED) {
-            cache->publish = false;
-            cache->pending_length = 0;
-            discard_deferred(cache);
-            return;
-        }
-        cache->deferred = chunk->next;
-        cache->deferred_count--;
-        talloc_free(chunk);
+    if (cache->writer) return true;
+    struct cache_writer *writer = calloc(1, sizeof(*writer));
+    if (!writer) return false;
+    // No talloc parent or mutable fields are shared with the demuxer thread.
+    // The stream and its cancel object live until stop_writer joins this worker.
+    struct floe_cache_stream *copy = writer->copy = talloc_zero(NULL, struct floe_cache_stream);
+    copy->stream = cache->stream;
+    copy->root = talloc_strdup(copy, cache->root);
+    copy->source_dir = talloc_strdup(copy, cache->source_dir);
+    copy->directory = talloc_strdup(copy, cache->directory);
+    copy->key = talloc_strdup(copy, cache->key);
+    copy->metadata = cache->metadata;
+    copy->max_bytes = cache->max_bytes;
+    copy->metadata_pending = true;
+    memcpy(copy->version, cache->version, sizeof(copy->version));
+    memcpy(copy->root_epoch, cache->root_epoch, sizeof(copy->root_epoch));
+    memcpy(copy->source_epoch, cache->source_epoch, sizeof(copy->source_epoch));
+    mp_mutex_init(&writer->mutex);
+    mp_cond_init(&writer->wakeup);
+    if (mp_thread_create(&writer->thread, cache_writer_thread, writer) != 0) {
+        mp_cond_destroy(&writer->wakeup); mp_mutex_destroy(&writer->mutex);
+        talloc_free(copy); free(writer); return false;
     }
-    cache->deferred_tail = NULL;
+    cache->writer = writer;
+    MP_VERBOSE(cache->stream, "Disk cache background writer v4.\n");
+    return true;
+}
+
+static void stop_writer(struct floe_cache_stream *cache, bool drain)
+{
+    struct cache_writer *writer = cache->writer;
+    if (!writer) return;
+    cache->writer = NULL;
+    mp_mutex_lock(&writer->mutex);
+    writer->closing = true;
+    writer->close_deadline = mp_time_ns() + MP_TIME_S_TO_NS(1);
+    writer->discard = !drain;
+    mp_cond_signal(&writer->wakeup);
+    mp_mutex_unlock(&writer->mutex);
+    mp_thread_join(writer->thread);
+    mp_cond_destroy(&writer->wakeup); mp_mutex_destroy(&writer->mutex);
+    talloc_free(writer->copy); free(writer);
 }
 
 static void flush_pending(struct floe_cache_stream *cache)
 {
-    if (mp_time_ns() >= cache->retry_after) drain_deferred(cache);
     if (!cache->publish || !cache->pending_length) {
         cache->pending_length = 0;
         return;
     }
-    enum cache_write_result result = cache->deferred ? CACHE_WRITE_BUSY :
-        write_chunk(cache, cache->pending_start, cache->pending, cache->pending_length);
-    if (result == CACHE_WRITE_BUSY) {
-        if (!cache->deferred)
-            cache->retry_after = mp_time_ns() + DEFERRED_RETRY_NS;
-        // Retain the exact received bytes across reads, seeks and idle periods.
-        // Every retry still validates the original clear lease/content version.
-        if (cache->deferred_count < MAX_DEFERRED_CHUNKS) {
-            struct deferred_chunk *chunk = talloc_zero(cache, struct deferred_chunk);
-            chunk->data = talloc_steal(chunk, cache->pending);
+    if (start_writer(cache)) {
+        struct cache_writer *writer = cache->writer;
+        mp_mutex_lock(&writer->mutex);
+        if (!writer->failed && writer->count < MAX_DEFERRED_CHUNKS) {
+            struct deferred_chunk *chunk = calloc(1, sizeof(*chunk));
+            mp_require(chunk);
+            chunk->data = talloc_steal(NULL, cache->pending);
             chunk->start = cache->pending_start;
             chunk->size = cache->pending_length;
-            if (cache->deferred_tail) cache->deferred_tail->next = chunk;
-            else cache->deferred = chunk;
-            cache->deferred_tail = chunk;
-            cache->deferred_count++;
+            if (writer->tail) writer->tail->next = chunk;
+            else writer->head = chunk;
+            writer->tail = chunk;
+            writer->count++;
             cache->pending = NULL;
+            mp_cond_signal(&writer->wakeup);
+        } else if (writer->failed) {
+            cache->publish = false;
         } else if (!cache->deferred_overflow_warned) {
             // Persistence is optional during an indefinitely unavailable disk.
             // Bound memory instead of blocking playback or growing without limit.
             MP_WARN(cache->stream, "Disk cache retry queue full; skipping new fragments.\n");
             cache->deferred_overflow_warned = true;
         }
-    } else if (result == CACHE_WRITE_DISABLED) {
+        mp_mutex_unlock(&writer->mutex);
+    } else {
         cache->publish = false;
-        discard_deferred(cache);
     }
     cache->pending_length = 0;
 }
@@ -862,10 +1149,8 @@ static void record_bytes(struct floe_cache_stream *cache, int64_t start,
 bool stream_floe_cache_flush_due(struct stream *s)
 {
     struct floe_cache_stream *cache = s ? s->floe_cache : NULL;
-    return cache && cache->publish &&
-        ((cache->deferred && mp_time_ns() >= cache->retry_after) ||
-         (cache->pending_length &&
-          mp_time_ns() - cache->pending_since >= MP_TIME_S_TO_NS(3)));
+    return cache && cache->publish && cache->pending_length &&
+        mp_time_ns() - cache->pending_since >= MP_TIME_S_TO_NS(3);
 }
 
 void stream_floe_cache_flush(struct stream *s)
@@ -886,18 +1171,18 @@ static int read_cached(struct floe_cache_stream *cache, int64_t position,
         floe_cache_lstat(cache->read_path, &st) == 0 && S_ISREG(st.st_mode) &&
         st.st_size == cache->read_length;
     if (!in_memory) {
-        DIR *dir = floe_cache_opendir(cache->directory);
-        if (!dir) { root_unlock(&lock); return 0; }
-        struct dirent *item;
+        struct cache_inventory *inventory = inventory_read(cache, cache->directory, false);
+        if (!inventory) { root_unlock(&lock); return 0; }
         struct cache_chunk chosen = {0}, chunk;
         char *path = NULL;
-        while ((item = readdir(dir))) {
-            if (!parse_chunk(item->d_name, cache->key, &chunk) ||
+        for (int i = 0; i < inventory->count; i++) {
+            const char *entry = inventory->files[i].path;
+            if (!parse_chunk(strrchr(entry, '/') + 1, cache->key, &chunk) ||
                 strcmp(chunk.version, cache->version) || chunk.start > position ||
                 position >= chunk.start + chunk.length ||
                 chunk.start + chunk.length > cache->metadata.length) continue;
             if (!path || chunk.start + chunk.length > chosen.start + chosen.length) {
-                char *candidate = mp_path_join(NULL, cache->directory, item->d_name);
+                char *candidate = talloc_strdup(NULL, entry);
                 struct stat candidate_stat;
                 if (floe_cache_lstat(candidate, &candidate_stat) != 0 || !S_ISREG(candidate_stat.st_mode)) {
                     talloc_free(candidate); continue;
@@ -907,7 +1192,6 @@ static int read_cached(struct floe_cache_stream *cache, int64_t position,
                 chosen = chunk;
             }
         }
-        closedir(dir);
         if (!path) { root_unlock(&lock); return 0; }
         void *ctx = talloc_new(NULL);
         int length = 0;
@@ -915,7 +1199,10 @@ static int read_cached(struct floe_cache_stream *cache, int64_t position,
         char checksum[65] = {0};
         if (bytes) sha256(checksum, bytes, length);
         if (!bytes || length != chosen.length || strcmp(checksum, chosen.checksum)) {
-            if (valid_lease(cache)) floe_cache_unlink(path);
+            if (valid_lease(cache) && inventory_before_change(cache, path)) {
+                floe_cache_unlink(path);
+                inventory_changed(cache, path, true);
+            }
             talloc_free(path); talloc_free(ctx); root_unlock(&lock); return 0;
         }
         if (!cache->read_buffer) cache->read_buffer = talloc_size(cache, FLOE_CACHE_CHUNK_SIZE);
@@ -943,16 +1230,15 @@ static int64_t next_cached_start(struct floe_cache_stream *cache, int64_t positi
     int64_t end = cache->metadata.length > 0 ? cache->metadata.length : 0;
     struct cache_lock lock;
     if (!cache->metadata.cacheable || !root_lock_for_io(cache, &lock)) return end;
-    DIR *dir = floe_cache_opendir(cache->directory);
-    if (dir) {
-        struct dirent *item;
+    struct cache_inventory *inventory = inventory_read(cache, cache->directory, false);
+    if (inventory) {
         struct cache_chunk chunk;
-        while ((item = readdir(dir))) {
-            if (parse_chunk(item->d_name, cache->key, &chunk) &&
+        for (int i = 0; i < inventory->count; i++) {
+            const char *entry = inventory->files[i].path;
+            if (parse_chunk(strrchr(entry, '/') + 1, cache->key, &chunk) &&
                 !strcmp(chunk.version, cache->version) && chunk.start > position &&
                 chunk.start < end) end = chunk.start;
         }
-        closedir(dir);
     }
     root_unlock(&lock);
     return end;
@@ -985,9 +1271,9 @@ static bool open_lower(struct floe_cache_stream *cache, int64_t position,
         cache->metadata = response;
         if (response.cacheable) {
             content_version(cache->version, &response);
-            enum cache_write_result result = register_metadata(cache);
-            cache->publish = result != CACHE_WRITE_DISABLED;
-            cache->metadata_pending = result == CACHE_WRITE_BUSY;
+            // Registration can scan an existing large cache for the first
+            // time. Let the writer do it after playback has received bytes.
+            cache->publish = true;
         }
     }
     cache->lower_end = cache->lower->seekable ? response.end : 0;
@@ -1011,8 +1297,6 @@ static int cache_fill_buffer(struct stream *s, void *buffer, int maximum)
 {
     struct floe_cache_stream *cache = s->floe_cache;
     if (cache->failed || maximum <= 0) return 0;
-    if (cache->deferred && mp_time_ns() >= cache->retry_after)
-        drain_deferred(cache);
     // Uncacheable streams retain the ordinary reader's request continuation,
     // decompression, metadata and cookies for their entire lifetime.
     if (!cache->metadata.cacheable)
@@ -1021,7 +1305,13 @@ static int cache_fill_buffer(struct stream *s, void *buffer, int maximum)
     if (cache->known_length >= 0 && position >= cache->known_length) {
         close_lower(cache); return 0;
     }
-    int hit = read_cached(cache, position, buffer, maximum);
+    // open_lower already bounded this transfer at the next cached island.
+    // Do not reopen metadata and enumerate the growing media directory for
+    // every small demuxer read within that known network gap. Concurrent
+    // writers are observed on the next gap/open/seek and still deduplicate.
+    bool in_gap = cache->lower && stream_tell(cache->lower) == position &&
+        cache->lower_end > position;
+    int hit = in_gap ? 0 : read_cached(cache, position, buffer, maximum);
     if (hit > 0) { close_lower(cache); return hit; }
     if (cache->lower && (stream_tell(cache->lower) != position ||
         (cache->lower_end > 0 && position >= cache->lower_end))) close_lower(cache);
@@ -1067,14 +1357,7 @@ static int cache_control(struct stream *s, int command, void *arg)
 static void finish_cache(struct floe_cache_stream *cache)
 {
     close_lower(cache);
-    const int64_t deadline = mp_time_ns() + MP_TIME_S_TO_NS(1);
-    while (cache->deferred) {
-        drain_deferred(cache);
-        if (!cache->deferred || mp_cancel_test(cache->stream->cancel) ||
-            mp_time_ns() >= deadline) break;
-        mp_sleep_ns(DEFERRED_RETRY_NS);
-    }
-    discard_deferred(cache);
+    stop_writer(cache, true);
 }
 
 static void cache_close(struct stream *s)
@@ -1089,8 +1372,8 @@ static void cache_destructor(void *arg)
 
 int stream_floe_cache_version(void)
 {
-    // v3 retains v2's disk format and adds bounded retries of received bytes.
-    return HAVE_LIBCURL ? 3 : 0;
+    // v4 keeps v2's files/leases and adds coordinated directory inventories.
+    return HAVE_LIBCURL ? 4 : 0;
 }
 
 int stream_floe_cache_open(struct stream *s, struct stream_open_args *args,
