@@ -2622,6 +2622,32 @@ Subtitles
     Specify the position of secondary subtitles on the screen. This is similar
     to ``--sub-pos`` but for secondary subtitles.
 
+``--secondary-sub-position=<absolute|above|below>``
+    Select absolute positioning (default), or place secondary subtitles above
+    or below the visible primary subtitle block. Relative positioning uses the
+    rendered glyph/image bounds after scaling, including outline and shadow,
+    but excluding transparent padding. The saved ``--secondary-sub-pos`` is
+    retained and used again when returning to ``absolute``.
+
+    When necessary, both blocks move together vertically to fit the output
+    canvas. If the requested gap alone prevents fitting, the effective gap is
+    reduced without changing the saved option. Oversized blocks can still clip.
+    Short empty intervals retain the previous block's reserved space. Seeking,
+    track changes, resizing, and style changes reset this reference; before a
+    primary cue exists, the configured primary style and position supply it.
+
+    Explicit ASS positioning, non-bottom alignment, drawings, clipping, and
+    animation retain the original absolute layout for both slots. This is a
+    conservative compatibility check, not a general ASS dialogue classifier.
+    Stripped ASS text can use relative positioning. Track selection, timing,
+    visibility and styles remain independent.
+
+``--secondary-sub-gap=<0-120>``
+    Edge-to-edge gap in relative mode (default: 12), shared by ``above`` and
+    ``below``. Units are reference pixels at an output canvas height of 720;
+    the actual pixel gap scales with output height. This option does not change
+    either absolute position or subtitle scale.
+
 ``--sub-speed=<0.1-10.0>``
     Multiply the subtitle event timestamps with the given value. Can be used
     to fix the playback speed for frame-based subtitle formats. Affects text

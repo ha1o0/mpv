@@ -13,6 +13,18 @@ import tempfile
 from floe_cache_preview import Player, Node
 
 
+def black_video(directory, width=640, height=360):
+    # Y4M avoids a dependency on optional libavdevice/lavfi builds.
+    path = directory / ('black-%dx%d.y4m' % (width, height))
+    if not path.exists():
+        frame = b'FRAME\n' + bytes([16]) * (width * height) + bytes([128]) * (width * height // 2)
+        with path.open('wb') as output:
+            output.write(('YUV4MPEG2 W%d H%d F10:1 Ip A1:1 C420jpeg\n' % (width, height)).encode())
+            for _ in range(120):
+                output.write(frame)
+    return path
+
+
 def screenshot(player):
     args = (C.c_char_p * 3)(b'screenshot-raw', b'subtitles', None)
     node = Node()
@@ -68,7 +80,7 @@ Dialogue: 0,0:00:00.00,0:00:20.00,Default,,0,0,0,,''' + title + '\n', encoding='
         assert player.get('secondary-sub-style') == 'shared'
         assert player.get('secondary-sub-hdr-peak') == 'shared'
         assert player.get('secondary-image-subs-hdr-peak') == 'shared'
-        player.frame('loadfile', 'av://lavfi:color=c=black:s=640x360:r=1:d=30')
+        player.frame('loadfile', str(black_video(directory)))
         player.command('sub-add', str(primary), 'select')
         player.command('sub-add', str(secondary), 'auto')
         set_option(player, 'secondary-sid', '2')
@@ -127,7 +139,7 @@ def test_bitmap_scale(library, directory):
     player = Player(library, **{'sub': 'auto', 'sub-ass-override': 'force',
                     'secondary-sub-ass-override': 'force', 'secondary-sub-pos': '10'})
     try:
-        player.frame('loadfile', 'av://lavfi:color=c=black:s=640x360:r=1:d=30')
+        player.frame('loadfile', str(black_video(directory)))
         player.command('sub-add', str(directory / 'bitmap-primary.idx'), 'select')
         player.command('sub-add', str(directory / 'bitmap-secondary.idx'), 'auto')
         set_option(player, 'secondary-sid', '2')

@@ -47,6 +47,10 @@ struct sd_ass_priv {
     struct ass_track *ass_track;
     struct ass_track *shadow_track; // for --sub-ass=no rendering
     bool ass_configured;
+    bool positioned;
+    bool position_checked;
+    long long position_check_start, position_check_end;
+    int position_check_events;
     bool is_converted;
     struct lavc_conv *converter;
     struct sd_filter **filters;
@@ -570,6 +574,11 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
     }
     if (converted || shared_opts->ass_style_override[sd->order]) {
         set_sub_pos = 100.0f - shared_opts->sub_pos[sd->order];
+        // Render ordinary secondary text away from the canvas edge before
+        // moving its complete bitmap block relative to primary subtitles.
+        if (sd->order == 1 && sd->relative_position &&
+            shared_opts->secondary_sub_position)
+            set_sub_pos = 50.0f;
         set_line_spacing = opts->sub_line_spacing;
         set_hinting = opts->sub_hinting;
     }
@@ -798,7 +807,33 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
 
     int changed;
     ASS_Image *imgs = ass_render_frame(renderer, track, ts, &changed);
+    if (shared_opts->secondary_sub_position &&
+        (!ctx->position_checked || ts < ctx->position_check_start ||
+         ts >= ctx->position_check_end || ctx->position_check_events != track->n_events))
+    {
+        ctx->position_checked = true;
+        ctx->position_check_start = ts;
+        ctx->position_check_end = LLONG_MAX;
+        ctx->position_check_events = track->n_events;
+        ctx->positioned = false;
+        for (int i = 0; !converted && i < track->n_events; i++) {
+            ASS_Event *event = &track->events[i];
+            if (event->Start > ts)
+                ctx->position_check_end = MPMIN(ctx->position_check_end, event->Start);
+            if (event->Start + event->Duration > ts)
+                ctx->position_check_end = MPMIN(ctx->position_check_end,
+                                                event->Start + event->Duration);
+            if (ts < event->Start || ts >= event->Start + event->Duration)
+                continue;
+            const char *text = event->Text ? event->Text : "";
+            if (track->styles[event->Style].Alignment != 2 || has_overrides(event->Text) ||
+                strstr(text, "\\an") || strstr(text, "\\a") || strstr(text, "\\t") ||
+                strstr(text, "\\fad") || strstr(text, "\\k") || strstr(text, "\\K"))
+                ctx->positioned = true;
+        }
+    }
     mp_sub_packer_pack_ass(ctx->packer, &imgs, 1, changed, !converted, format, res);
+    res->positioned = shared_opts->secondary_sub_position && ctx->positioned;
 
 done:
     // mangle_colors() modifies the color field, so copy the thing _before_.
@@ -1113,6 +1148,7 @@ static int control(struct sd *sd, enum sd_ctrl cmd, void *arg)
             assobjects_init(sd);
         }
         ctx->ass_configured = false; // ass always needs to be reconfigured
+        ctx->position_checked = false;
         return CONTROL_OK;
     }
     default:

@@ -148,6 +148,8 @@ struct mp_subtitle_shared_opts {
     float sub_pos[2];
     bool sub_visibility[2];
     int ass_style_override[2];
+    int secondary_sub_position;
+    float secondary_sub_gap;
 };
 
 struct mp_osd_render_opts {

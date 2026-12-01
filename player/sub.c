@@ -66,6 +66,7 @@ void redraw_subs(struct MPContext *mpctx)
 
 void reset_subtitle_state(struct MPContext *mpctx)
 {
+    osd_reset_subtitle_layout(mpctx->osd);
     for (int n = 0; n < mpctx->num_tracks; n++)
         reset_subtitles(mpctx, mpctx->tracks[n]);
     term_osd_clear_subs(mpctx);

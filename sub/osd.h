@@ -83,6 +83,7 @@ struct sub_bitmaps {
     int change_id;  // Incremented on each change (0 is never used)
 
     bool video_color_space; // True if the bitmap is in video color space
+    bool positioned; // Authored ASS positioning/animation: retain native layout.
 };
 
 // Identify the secondary subtitle overlay without exposing OSD internals.
@@ -198,6 +199,7 @@ bool osd_query_and_reset_want_redraw(struct osd_state *osd);
 
 void osd_set_text(struct osd_state *osd, const char *text);
 void osd_set_sub(struct osd_state *osd, int index, struct dec_sub *dec_sub);
+void osd_reset_subtitle_layout(struct osd_state *osd);
 
 bool osd_get_render_subs_in_filter(struct osd_state *osd);
 void osd_set_render_subs_in_filter(struct osd_state *osd, bool s);

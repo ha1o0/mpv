@@ -208,6 +208,7 @@ sources = files(
     'sub/img_convert.c',
     'sub/lavc_conv.c',
     'sub/osd.c',
+    'sub/secondary_layout.c',
     'sub/osd_libass.c',
     'sub/packer.c',
     'sub/sd_ass.c',

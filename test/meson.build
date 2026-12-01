@@ -73,6 +73,10 @@ img_utils = static_library('img-utils', 'img_utils.c', include_directories: incd
                            dependencies: [libavcodec, libplacebo], objects: img_utils_objects)
 
 # The actual tests.
+secondary_layout = executable('secondary-layout', files('secondary_layout.c', '../sub/secondary_layout.c'),
+                              include_directories: incdir)
+test('secondary-layout', secondary_layout)
+
 chmap_files = [
     'audio/chmap_avchannel.c',
     'audio/chmap_sel.c',
@@ -177,6 +181,14 @@ if get_option('libmpv')
         # ctypes loads the built library into the host Python process. Run
         # cross-built libraries separately on their target with this script.
         if not meson.is_cross_build()
+            test('libmpv-secondary-style', python,
+                 args: [files('secondary_subtitle_style.py'), '--library', mpvlib.full_path()],
+                 env: ['PYTHONDONTWRITEBYTECODE=1'],
+                 depends: mpvlib, timeout: 90, suite: 'libmpv')
+            test('libmpv-secondary-position', python,
+                 args: [files('secondary_subtitle_position.py'), '--library', mpvlib.full_path()],
+                 env: ['PYTHONDONTWRITEBYTECODE=1'],
+                 depends: mpvlib, timeout: 90, suite: 'libmpv')
             test('libmpv-cache-preview', python,
                  args: [files('floe_cache_preview.py'), '--library', mpvlib.full_path()],
                  depends: mpvlib, timeout: 90, suite: 'libmpv')

@@ -176,6 +176,9 @@ struct osd_state *osd_create(struct mpv_global *global)
     struct osd_state *osd = talloc_zero(NULL, struct osd_state);
     *osd = (struct osd_state) {
         .opts_cache = m_config_cache_alloc(osd, global, &mp_osd_render_sub_opts),
+        .subtitle_opts_cache = m_config_cache_alloc(osd, global, &mp_subtitle_shared_sub_opts),
+        .subtitle_style_cache = m_config_cache_alloc(osd, global, &mp_subtitle_sub_opts),
+        .subtitle_layout_pts = MP_NOPTS_VALUE,
         .global = global,
         .log = mp_log_new(osd, global->log, "osd"),
         .force_video_pts = MP_NOPTS_VALUE,
@@ -232,7 +235,9 @@ void osd_set_sub(struct osd_state *osd, int index, struct dec_sub *dec_sub)
     if (index >= 0 && index < 2) {
         struct osd_object *obj = osd->objs[OSDTYPE_SUB + index];
         obj->sub = dec_sub;
+        obj->subtitle_positioned = false;
         obj->vo_change_id += 1;
+        osd->subtitle_layout = (struct secondary_layout_state){0};
     }
     osd->want_redraw_notification = true;
     mp_mutex_unlock(&osd->lock);
@@ -244,6 +249,18 @@ bool osd_get_render_subs_in_filter(struct osd_state *osd)
     bool r = osd->render_subs_in_filter;
     mp_mutex_unlock(&osd->lock);
     return r;
+}
+
+void osd_reset_subtitle_layout(struct osd_state *osd)
+{
+    if (!osd)
+        return;
+    mp_mutex_lock(&osd->lock);
+    osd->subtitle_layout = (struct secondary_layout_state){0};
+    osd->subtitle_layout_pts = MP_NOPTS_VALUE;
+    for (int i = 0; i < 2; i++)
+        osd->objs[OSDTYPE_SUB + i]->subtitle_positioned = false;
+    mp_mutex_unlock(&osd->lock);
 }
 
 void osd_set_render_subs_in_filter(struct osd_state *osd, bool s)
@@ -329,7 +346,8 @@ void osd_resize(struct osd_state *osd, struct mp_osd_res res)
 static struct sub_bitmaps *render_object(struct osd_state *osd,
                                          struct osd_object *obj,
                                          struct mp_osd_res osdres, double video_pts,
-                                         const bool sub_formats[SUBBITMAP_COUNT])
+                                         const bool sub_formats[SUBBITMAP_COUNT],
+                                         bool relative)
 {
     int format = SUBBITMAP_LIBASS;
     if (!sub_formats[format] || osd->opts->force_rgba_osd)
@@ -341,10 +359,24 @@ static struct sub_bitmaps *render_object(struct osd_state *osd,
 
     if (obj->type == OSDTYPE_SUB) {
         if (obj->sub && sub_is_primary_visible(obj->sub))
-            res = sub_get_bitmaps(obj->sub, obj->vo_res, format, video_pts);
+            res = sub_get_bitmaps(obj->sub, obj->vo_res, format, video_pts, false);
     } else if (obj->type == OSDTYPE_SUB2) {
-        if (obj->sub && sub_is_secondary_visible(obj->sub))
-            res = sub_get_bitmaps(obj->sub, obj->vo_res, format, video_pts);
+        if (obj->sub && sub_is_secondary_visible(obj->sub)) {
+            bool applied = relative && !obj->subtitle_positioned;
+            res = sub_get_bitmaps(obj->sub, obj->vo_res, format, video_pts, applied);
+            if (res) {
+                bool needed = relative && !res->positioned;
+                if (needed != applied) {
+                    int changed = res->change_id;
+                    talloc_free(res);
+                    res = sub_get_bitmaps(obj->sub, obj->vo_res, format, video_pts, needed);
+                    // A rerender can reuse cached pixels. Do not lose the
+                    // first render's invalidation when switching layout paths.
+                    if (res)
+                        res->change_id += changed;
+                }
+            }
+        }
     } else if (obj->type == OSDTYPE_EXTERNAL2) {
         if (obj->external2 && obj->external2->format) {
             res = sub_bitmaps_copy(NULL, obj->external2); // need to be owner
@@ -360,6 +392,7 @@ static struct sub_bitmaps *render_object(struct osd_state *osd,
     }
 
     if (res) {
+        obj->subtitle_positioned = res->positioned;
         obj->vo_change_id += res->change_id;
 
         res->render_index = obj->type;
@@ -367,6 +400,133 @@ static struct sub_bitmaps *render_object(struct osd_state *osd,
     }
 
     return res;
+}
+
+static bool subtitle_row_visible(struct sub_bitmaps *imgs, struct sub_bitmap *p, int y)
+{
+    unsigned char *row = (unsigned char *)p->bitmap + y * p->stride;
+    for (int x = 0; x < p->w; x++) {
+        unsigned char alpha = imgs->format == SUBBITMAP_LIBASS ? row[x] : row[x * 4 + 3];
+        if (alpha)
+            return true;
+    }
+    return false;
+}
+
+static struct subtitle_bounds subtitle_bounds(struct osd_object *obj, struct sub_bitmaps *imgs)
+{
+    struct subtitle_bounds bounds = {0};
+    if (!imgs)
+        return bounds;
+    if (obj->subtitle_bounds_change_id == imgs->change_id)
+        return obj->subtitle_bounds;
+    for (int n = 0; imgs && n < imgs->num_parts; n++) {
+        struct sub_bitmap *p = &imgs->parts[n];
+        if (p->w <= 0 || p->h <= 0 || p->dw <= 0 || p->dh <= 0 ||
+            (imgs->format == SUBBITMAP_LIBASS && (p->libass.color & 255) == 255))
+            continue;
+        int first = 0, last = p->h;
+        if (p->bitmap && p->w > 0 && p->h > 0 &&
+            (imgs->format == SUBBITMAP_LIBASS || imgs->format == SUBBITMAP_BGRA))
+        {
+            while (first < last && !subtitle_row_visible(imgs, p, first))
+                first++;
+            while (last > first && !subtitle_row_visible(imgs, p, last - 1))
+                last--;
+        }
+        if (first >= last)
+            continue;
+        int top = p->y + (int)((int64_t)first * p->dh / p->h);
+        int bottom = p->y + (int)(((int64_t)last * p->dh + p->h - 1) / p->h);
+        bounds.top = bounds.valid ? MPMIN(bounds.top, top) : top;
+        bounds.bottom = bounds.valid ? MPMAX(bounds.bottom, bottom) : bottom;
+        bounds.valid = true;
+    }
+    obj->subtitle_bounds_change_id = imgs->change_id;
+    obj->subtitle_bounds = bounds;
+    return bounds;
+}
+
+static void translate_subtitle(struct sub_bitmaps *imgs, int dy, int height)
+{
+    int count = 0;
+    for (int n = 0; n < imgs->num_parts; n++) {
+        struct sub_bitmap p = imgs->parts[n];
+        p.y += dy;
+        // libass output must stay clipped, including transparent glyph padding.
+        // Keep both the CPU pointer and the packed texture coordinates in sync.
+        if (imgs->format == SUBBITMAP_LIBASS) {
+            int top = MPCLAMP(-p.y, 0, p.h);
+            int bottom = MPCLAMP(p.y + p.h - height, 0, p.h - top);
+            p.h -= top + bottom;
+            if (!p.h)
+                continue;
+            p.y += top;
+            p.bitmap = (unsigned char *)p.bitmap + top * p.stride;
+            p.src_y += top;
+            p.dh = p.h;
+        }
+        imgs->parts[count++] = p;
+    }
+    imgs->num_parts = count;
+}
+
+static void position_secondary_subtitle(struct osd_state *osd,
+    struct sub_bitmap_list *list, struct mp_osd_res res, double pts, bool changed)
+{
+    struct mp_subtitle_shared_opts *opts = osd->subtitle_opts_cache->opts;
+    struct mp_subtitle_opts *style = osd->subtitle_style_cache->opts;
+    // Only timeline discontinuities reset the cue anchor. A normal pause or
+    // an empty subtitle interval retains it; seeking resets it explicitly.
+    if (changed || !osd_res_equals(res, osd->subtitle_layout_res) ||
+        pts == MP_NOPTS_VALUE || osd->subtitle_layout_pts == MP_NOPTS_VALUE ||
+        pts < osd->subtitle_layout_pts)
+        osd->subtitle_layout = (struct secondary_layout_state){0};
+    osd->subtitle_layout_res = res;
+    osd->subtitle_layout_pts = pts;
+
+    struct sub_bitmaps *imgs[2] = {0};
+    for (int i = 0; i < list->num_items; i++) {
+        struct sub_bitmaps *item = list->items[i];
+        if (item->render_index == OSDTYPE_SUB || item->render_index == OSDTYPE_SUB2)
+            imgs[item->render_index - OSDTYPE_SUB] = item;
+    }
+    struct secondary_layout_result offset = {0};
+    if (opts->secondary_sub_position && osd->objs[OSDTYPE_SUB2]->sub &&
+        opts->sub_visibility[1] &&
+        !(opts->sub_visibility[0] && osd->objs[OSDTYPE_SUB]->subtitle_positioned) &&
+        !osd->objs[OSDTYPE_SUB2]->subtitle_positioned)
+    {
+        double scale = res.h / 720.0;
+        double primary_scale = style->sub_scale;
+        int bottom = lrint(res.h * opts->sub_pos[0] / 100.0 -
+            style->sub_style->margin_y * scale * primary_scale);
+        struct subtitle_bounds fallback = {
+            .top = bottom - lrint(style->sub_style->font_size * scale * primary_scale),
+            .bottom = bottom, .valid = true,
+        };
+        offset = secondary_layout(&osd->subtitle_layout,
+            opts->secondary_sub_position, res.h,
+            lrint(opts->secondary_sub_gap * scale),
+            subtitle_bounds(osd->objs[OSDTYPE_SUB], imgs[0]),
+            subtitle_bounds(osd->objs[OSDTYPE_SUB2], imgs[1]), fallback);
+    } else {
+        osd->subtitle_layout = (struct secondary_layout_state){0};
+    }
+    int offsets[] = {offset.primary_dy, offset.secondary_dy};
+    for (int i = 0; i < 2; i++) {
+        struct osd_object *obj = osd->objs[OSDTYPE_SUB + i];
+        if (obj->subtitle_layout_dy != offsets[i]) {
+            obj->subtitle_layout_dy = offsets[i];
+            obj->vo_change_id++;
+            list->change_id++;
+        }
+        if (imgs[i]) {
+            if (offsets[i])
+                translate_subtitle(imgs[i], offsets[i], res.h);
+            imgs[i]->change_id = obj->vo_change_id;
+        }
+    }
 }
 
 // Render OSD to a list of bitmap and return it. The returned object is
@@ -393,6 +553,10 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
     if (draw_flags & OSD_DRAW_SUB_FILTER)
         draw_flags |= OSD_DRAW_SUB_ONLY;
 
+    bool subtitle_options_changed = m_config_cache_update(osd->subtitle_opts_cache);
+    subtitle_options_changed |= m_config_cache_update(osd->subtitle_style_cache);
+    struct mp_subtitle_shared_opts *shared = osd->subtitle_opts_cache->opts;
+    bool relative = shared->secondary_sub_position != 0;
     for (int n = 0; n < MAX_OSD_PARTS; n++) {
         struct osd_object *obj = osd->objs[n];
 
@@ -409,7 +573,10 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
         stats_time_start(osd->stats, stat_type_render);
 
         struct sub_bitmaps *imgs =
-            render_object(osd, obj, res, video_pts, formats);
+            render_object(osd, obj, res, video_pts, formats, relative);
+        if (obj->type == OSDTYPE_SUB && shared->sub_visibility[0] &&
+            obj->subtitle_positioned)
+            relative = false;
 
         stats_time_end(osd->stats, stat_type_render);
 
@@ -425,9 +592,12 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
         }
 
         list->change_id += obj->vo_change_id;
-
         talloc_free(imgs);
     }
+
+    if (!(draw_flags & OSD_DRAW_OSD_ONLY) &&
+        (!osd->render_subs_in_filter || (draw_flags & OSD_DRAW_SUB_FILTER)))
+        position_secondary_subtitle(osd, list, res, video_pts, subtitle_options_changed);
 
     double elapsed = MP_TIME_NS_TO_MS(mp_time_ns() - start_time);
     bool slow = elapsed > 5;

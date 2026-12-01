@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 
 #include "osd.h"
+#include "secondary_layout.h"
 #include "osdep/threads.h"
 
 enum mp_osdtype {
@@ -51,6 +52,10 @@ struct osd_object {
     int vo_change_id;
     struct mp_osd_res vo_res;
     bool vo_had_output;
+    int subtitle_layout_dy;
+    bool subtitle_positioned;
+    struct subtitle_bounds subtitle_bounds;
+    int subtitle_bounds_change_id;
 
     // Internally used by osd_libass.c
     bool changed;
@@ -83,6 +88,12 @@ struct osd_state {
     struct stats_ctx *stats;
 
     struct mp_draw_sub_cache *draw_cache;
+
+    struct m_config_cache *subtitle_opts_cache;
+    struct m_config_cache *subtitle_style_cache;
+    struct secondary_layout_state subtitle_layout;
+    struct mp_osd_res subtitle_layout_res;
+    double subtitle_layout_pts;
 };
 
 // defined in osd_libass.c

@@ -420,9 +420,16 @@ void sub_redecode_cached_packets(struct dec_sub *sub)
 
 // Unref sub_bitmaps.rc to free the result. May return NULL.
 struct sub_bitmaps *sub_get_bitmaps(struct dec_sub *sub, struct mp_osd_res dim,
-                                    int format, double pts)
+                                    int format, double pts, bool relative)
 {
     mp_mutex_lock(&sub->lock);
+
+    if (sub->sd->relative_position != relative) {
+        sub->sd->relative_position = relative;
+        uint64_t flags = UPDATE_OSD;
+        if (sub->sd->driver->control)
+            sub->sd->driver->control(sub->sd, SD_CTRL_UPDATE_OPTS, &flags);
+    }
 
     pts = pts_to_subtitle(sub, pts);
 
