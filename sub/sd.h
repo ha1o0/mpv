@@ -26,6 +26,7 @@ struct sd {
     const struct sd_functions *driver;
     void *priv;
     int order;
+    bool relative_position;
 
     struct attachment_list *attachments;
     struct mp_codec_params *codec;
