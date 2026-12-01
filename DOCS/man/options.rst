@@ -2636,11 +2636,12 @@ Subtitles
     track changes, resizing, and style changes reset this reference; before a
     primary cue exists, the configured primary style and position supply it.
 
-    Explicit ASS positioning, non-bottom alignment, drawings, clipping, and
-    animation retain the original absolute layout for both slots. This is a
-    conservative compatibility check, not a general ASS dialogue classifier.
-    Stripped ASS text can use relative positioning. Track selection, timing,
-    visibility and styles remain independent.
+    Relative mode takes priority over authored ASS vertical placement. The
+    rendered secondary block is translated as a whole, preserving its internal
+    arrangement, horizontal positions, colors and effects. Tagged cues do not
+    switch back to absolute positioning. Switch to ``absolute`` to retain
+    original ASS screen coordinates. Track selection, timing, visibility and
+    styles remain independent.
 
 ``--secondary-sub-gap=<0-120>``
     Edge-to-edge gap in relative mode (default: 12), shared by ``above`` and

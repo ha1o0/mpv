@@ -83,7 +83,7 @@ struct sub_bitmaps {
     int change_id;  // Incremented on each change (0 is never used)
 
     bool video_color_space; // True if the bitmap is in video color space
-    bool positioned; // Authored ASS positioning/animation: retain native layout.
+    bool positioned; // Rasterize authored ASS positions before relative translation.
 };
 
 // Identify the secondary subtitle overlay without exposing OSD internals.

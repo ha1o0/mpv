@@ -492,10 +492,11 @@ static void position_secondary_subtitle(struct osd_state *osd,
             imgs[item->render_index - OSDTYPE_SUB] = item;
     }
     struct secondary_layout_result offset = {0};
+    // Relative placement is an explicit user choice. Authored ASS positioning
+    // affects how we rasterize a cue, but must never switch either slot back
+    // to its absolute position when a tagged cue appears during playback.
     if (opts->secondary_sub_position && osd->objs[OSDTYPE_SUB2]->sub &&
-        opts->sub_visibility[1] &&
-        !(opts->sub_visibility[0] && osd->objs[OSDTYPE_SUB]->subtitle_positioned) &&
-        !osd->objs[OSDTYPE_SUB2]->subtitle_positioned)
+        opts->sub_visibility[1])
     {
         double scale = res.h / 720.0;
         double primary_scale = style->sub_scale;
@@ -574,10 +575,6 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
 
         struct sub_bitmaps *imgs =
             render_object(osd, obj, res, video_pts, formats, relative);
-        if (obj->type == OSDTYPE_SUB && shared->sub_visibility[0] &&
-            obj->subtitle_positioned)
-            relative = false;
-
         stats_time_end(osd->stats, stat_type_render);
 
         if (imgs && imgs->num_parts > 0) {

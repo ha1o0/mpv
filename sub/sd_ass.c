@@ -826,9 +826,16 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res dim,
             if (ts < event->Start || ts >= event->Start + event->Duration)
                 continue;
             const char *text = event->Text ? event->Text : "";
+            // Legacy \a alignment tags require a numeric argument; \alpha
+            // only changes opacity. Fades, karaoke and style transforms also
+            // keep the ordinary dialogue anchor and can use the neutral canvas.
+            bool legacy_alignment = false;
+            for (const char *a = text; (a = strstr(a, "\\a")); a += 2) {
+                if (a[2] >= '0' && a[2] <= '9')
+                    legacy_alignment = true;
+            }
             if (track->styles[event->Style].Alignment != 2 || has_overrides(event->Text) ||
-                strstr(text, "\\an") || strstr(text, "\\a") || strstr(text, "\\t") ||
-                strstr(text, "\\fad") || strstr(text, "\\k") || strstr(text, "\\K"))
+                strstr(text, "\\an") || legacy_alignment)
                 ctx->positioned = true;
         }
     }
