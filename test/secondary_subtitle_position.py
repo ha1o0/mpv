@@ -9,6 +9,7 @@ import ctypes as C
 from pathlib import Path
 import tempfile
 import shutil
+import struct
 import time
 from floe_cache_preview import Player, Node
 from secondary_subtitle_style import set_option, black_video
@@ -63,6 +64,7 @@ def create_player(library, directory, primary_text='PRIMARY ABC xyz', secondary_
     ass(primary, primary_text)
     if secondary_ass:
         ass(secondary, r'{\pos(320,60)}SECONDARY SIGN')
+        secondary.write_text(secondary.read_text(encoding='utf8').replace('&H0000FFFF', '&H0000FF00'), encoding='utf8')
     else:
         secondary.write_text('1\n00:00:00,000 --> 00:00:10,000\nSECONDARY ABC xyz\n', encoding='utf8')
     player = Player(library, **{'sub': 'auto', 'sub-ass-override': 'no',
@@ -132,27 +134,114 @@ def test_position(library, directory):
 
 
 def test_positioned(library, directory):
-    player = create_player(library, directory, r'{\pos(320,60)}PRIMARY SIGN')
+    # Relative placement is an explicit user choice, including authored ASS
+    # positions. Keep horizontal placement/styles, but never swap the slots.
+    for secondary_ass in (False, True):
+        player = create_player(library, directory,
+            'PRIMARY ABC xyz' if secondary_ass else r'{\pos(320,60)}PRIMARY SIGN',
+            secondary_ass=secondary_ass)
+        try:
+            if secondary_ass:
+                set_option(player, 'secondary-sub-ass-override', 'force')
+            baseline = frame(player)
+            for mode in ('above', 'below'):
+                set_option(player, 'secondary-sub-position', mode)
+                check_gap(frame(player), mode, 6)
+                check_gap(frame(player, 5), mode, 6)
+            set_option(player, 'secondary-sub-position', 'absolute')
+            assert frame(player) == baseline, 'authored absolute ASS layout did not restore'
+            print('PASS authored ASS positions obey relative order and restore in absolute mode; secondary={}'.format(secondary_ass))
+        finally:
+            player.close()
+
+
+def pgs_fixture(path):
+    # Synthetic Matroska PGS track, like embedded SUP in real videos. The white
+    # bitmap stays at the dialogue anchor until the next display set at 10 s.
+    def segment(kind, data):
+        return struct.pack('>BH', kind, len(data)) + data
+    def presentation(timestamp, count):
+        data = struct.pack('>HHBHBBBB', 640, 360, 0x10, timestamp,
+                           0x80 if timestamp == 0 else 0, 0, 0, count)
+        if count:
+            data += struct.pack('>HBBHH', 0, 0, 0, 220, 320)
+        return segment(0x16, data)
+    rle = (bytes([1]) * 200 + b'\0\0') * 24
+    palette = segment(0x14, bytes([0, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, 255]))
+    bitmap = segment(0x15, struct.pack('>HBB', 0, 0, 0xc0) +
+                     (len(rle) + 4).to_bytes(3, 'big') + struct.pack('>HH', 200, 24) + rle)
+    window = segment(0x17, struct.pack('>BBHHHH', 1, 0, 220, 320, 200, 24))
+    display = presentation(0, 1) + window + palette + bitmap + segment(0x80, b'')
+    clear = presentation(10, 0) + segment(0x80, b'')
+    def element(identifier, data):
+        size = len(data)
+        width = next(n for n in range(1, 9) if size < (1 << (7 * n)) - 1)
+        return bytes.fromhex(identifier) + (size | (1 << (7 * width))).to_bytes(width, 'big') + data
+    def integer(identifier, value):
+        return element(identifier, value.to_bytes(max(1, (value.bit_length() + 7) // 8), 'big'))
+    header = element('1a45dfa3', integer('4286', 1) + integer('42f7', 1) +
+                     integer('42f2', 4) + integer('42f3', 8) + element('4282', b'matroska') +
+                     integer('4287', 4) + integer('4285', 2))
+    info = element('1549a966', integer('2ad7b1', 1000000) + element('4489', struct.pack('>d', 10000)))
+    tracks = element('1654ae6b', element('ae', integer('d7', 1) + integer('73c5', 1) +
+                     integer('83', 17) + element('86', b'S_HDMV/PGS')))
+    clusters = b''
+    for timestamp, payload in ((0, display), (10000, clear)):
+        clusters += element('1f43b675', integer('e7', timestamp) +
+                            element('a3', b'\x81\0\0\x80' + payload))
+    path.write_bytes(header + element('18538067', info + tracks + clusters))
+
+
+def test_bitmap_ass_transitions(library, directory):
+    primary = directory / 'primary.mks'
+    pgs_fixture(primary)
+    secondary = directory / 'secondary-transitions.ass'
+    ass(secondary, 'unused')
+    header = secondary.read_text(encoding='utf8').split('Dialogue:', 1)[0].replace('&H0000FFFF', '&H0000FF00')
+    # Keep PGS/SUP primary active while ASS moves through common cue tags.
+    tags = ['', r'{\an2}', r'{\alpha&H00&}', r'{\fad(50,50)}',
+            r'{\k20}', r'{\pos(320,50)}', r'{\move(320,40,320,60)}',
+            r'{\t(0,800,\1c&H00FF00&)}', '']
+    events = []
+    for i, tag in enumerate(tags):
+        events.append('Dialogue: 0,0:00:{0:02d}.00,0:00:{1:02d}.00,Default,,0,0,0,,{2}SECONDARY ABC xyz'.format(i, i + 1, tag))
+        if i == 7:
+            events.append(r'Dialogue: 0,0:00:07.00,0:00:08.00,Default,,0,0,0,,{\pos(320,80)}SECONDARY CREDIT')
+    secondary.write_text(header + '\n'.join(events) + '\n', encoding='utf8')
+    player = Player(library, **{'sub': 'auto', 'sub-ass-override': 'force',
+        'secondary-sub-ass-override': 'scale', 'secondary-sub-style': 'independent',
+        'secondary-sub-color': '#FF00FF00', 'secondary-sub-border-size': '0',
+        'secondary-sub-shadow-offset': '0', 'secondary-sub-back-color': '#00000000',
+        'secondary-sub-pos': '10', 'sub-delay': '0', 'secondary-sub-delay': '0'})
     try:
-        baseline = frame(player)
+        player.frame('loadfile', str(black_video(directory)))
+        player.command('sub-add', str(primary), 'select')
+        player.command('sub-add', str(secondary), 'auto')
+        set_option(player, 'secondary-sid', '2')
         for mode in ('above', 'below'):
             set_option(player, 'secondary-sub-position', mode)
-            assert frame(player) == baseline, 'positioned ASS must retain original layout'
-            check_gap(frame(player, 5), mode, 6)
-        print('PASS authored ASS positioning preserves both original layouts')
-    finally:
-        player.close()
-    player = create_player(library, directory, secondary_ass=True)
-    try:
-        # Force colors to distinguish slots while retaining position tags.
-        set_option(player, 'secondary-sub-ass-override', 'force')
-        baseline = frame(player)
-        for mode in ('above', 'below'):
-            set_option(player, 'secondary-sub-position', mode)
-            assert frame(player) == baseline, 'secondary ASS sign was relocated'
-        set_option(player, 'secondary-sub-ass-override', 'strip')
-        check_gap(frame(player), 'below', 6)
-        print('PASS secondary ASS signs preserved, stripped text supports relative layout')
+            for i, tag in enumerate(tags):
+                timestamp = i + 0.4
+                player.frame('seek', str(timestamp), 'absolute+exact')
+                try:
+                    check_gap(bounds(player, primary_any=True), mode, 6)
+                except AssertionError as error:
+                    raise AssertionError((mode, timestamp, tag, error)) from error
+            # Exercise cue transitions with no explicit seek at each boundary.
+            player.frame('seek', '0.4', 'absolute+exact')
+            for _ in range(85):
+                position = player.get('time-pos')
+                boxes = bounds(player, primary_any=True)
+                # A fade is fully transparent at the cue's first instant.
+                if boxes[1] is None and abs(position - 3.0) < 0.001:
+                    assert boxes[0], boxes
+                else:
+                    check_gap(boxes, mode, 6)
+                player.command('frame-step')
+                deadline = time.monotonic() + 3
+                while player.get('time-pos') <= position and time.monotonic() < deadline:
+                    player.lib.mpv_wait_event(player.handle, 0.01)
+        print('PASS SUP primary + ASS secondary preserve above/below through alignment, opacity, fades, karaoke, position and animation cues')
     finally:
         player.close()
 
@@ -250,6 +339,7 @@ def main():
         test_positioned(args.library.resolve(), Path(directory))
         test_viewport(args.library.resolve(), Path(directory))
         test_bitmap_position(args.library.resolve(), Path(directory))
+        test_bitmap_ass_transitions(args.library.resolve(), Path(directory))
 
 
 if __name__ == '__main__':
