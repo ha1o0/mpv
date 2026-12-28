@@ -425,7 +425,6 @@ typedef enum mpv_render_param_type {
      */
     MPV_RENDER_PARAM_SW_POINTER = 20,
     /**
-    /**
      * Required parameters for initializing the Direct3D 11 renderer. Valid
      * for mpv_render_context_create().
      * Type: mpv_d3d11_init_params*
