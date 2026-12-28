@@ -502,7 +502,7 @@ static void position_secondary_subtitle(struct osd_state *osd,
         opts->sub_visibility[1])
     {
         double scale = res.h / 720.0;
-        double primary_scale = style->sub_scale;
+        double primary_scale = style->sub_scale[0];
         int bottom = lrint(res.h * opts->sub_pos[0] / 100.0 -
             style->sub_style->margin_y * scale * primary_scale);
         struct subtitle_bounds fallback = {
