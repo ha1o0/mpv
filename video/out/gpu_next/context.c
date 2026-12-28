@@ -348,8 +348,8 @@ static int libmpv_gpu_next_wrap_fbo_d3d11(struct libmpv_gpu_next_context *ctx,
         .tex = (ID3D11Resource *)d3d_tex,
         .array_slice = 0,
         .fmt = desc.Format,
-        .w = fbo->w > 0 ? fbo->w : desc.Width,
-        .h = fbo->h > 0 ? fbo->h : desc.Height,
+        .w = desc.Width,
+        .h = desc.Height,
     ));
     if (!tex) {
         MP_ERR(ctx, "Failed to wrap provided D3D11 FBO as a libplacebo texture.\n");
